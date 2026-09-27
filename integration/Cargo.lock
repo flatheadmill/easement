@@ -1169,6 +1169,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-tungstenite",
+ "uuid",
 ]
 
 [[package]]

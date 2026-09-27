@@ -28,6 +28,7 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_tungstenite::tungstenite::Message;
 
 mod screenshot;
+mod companion;
 
 // NDJSON log. One channel, one file, queryable with jq. The broadcast channel sheds load
 // automatically and reports how many messages were dropped via RecvError::Lagged(n).
@@ -156,7 +157,8 @@ impl LogEntry {
 
 async fn init_log() {
     let home = env::var("HOME").expect("HOME not set");
-    let log_dir = PathBuf::from(&home).join(".local/state/easement");
+    let log_dir = env::var_os("EASEMENT_LOG_DIR").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&home).join(".local/state/easement"));
     let mut dir = tokio::fs::DirBuilder::new();
     dir.recursive(true).mode(0o700);
     if let Err(e) = dir.create(&log_dir).await {
@@ -325,6 +327,16 @@ fn make_json_response(resp: JsonRpcResponse) -> Response<Full<Bytes>> {
         .header("content-type", "application/json")
         .body(Full::new(Bytes::from(json)))
         .unwrap_or_else(|e| fatal(format!("json response build failed: {}", e)))
+}
+
+fn make_value_response(status: StatusCode, value: Value) -> Response<Full<Bytes>> {
+    let json = serde_json::to_string(&value)
+        .unwrap_or_else(|e| fatal(format!("value response serialization failed: {}", e)));
+    Response::builder()
+        .status(status)
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from(json)))
+        .unwrap_or_else(|e| fatal(format!("value response build failed: {}", e)))
 }
 
 fn easement_port() -> u16 {
@@ -698,6 +710,21 @@ async fn handle_request(
             let transcript = parts.get(1).map(|s| s.to_string());
             Ok(handle_mcp(req, &slug, transcript.as_deref(), main_tx).await)
         }
+    } else if path == "/status" {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if main_tx.send(MainEvent::Status { reply: reply_tx }).is_err() {
+            return Ok(make_value_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "routing pump unavailable" }),
+            ));
+        }
+        match reply_rx.await {
+            Ok(status) => Ok(make_value_response(StatusCode::OK, status)),
+            Err(_) => Ok(make_value_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({ "error": "routing pump dropped status reply" }),
+            )),
+        }
     } else if path == "/health" {
         Ok(Response::builder()
             .status(StatusCode::OK)
@@ -826,6 +853,16 @@ enum SocketPacket {
     Connect {
         who: String,
         r#where: Option<String>,
+        #[serde(default)]
+        instance_id: Option<String>,
+        #[serde(default)]
+        version: Option<String>,
+        #[serde(default)]
+        arch: Option<String>,
+        #[serde(default)]
+        sandbox: Option<String>,
+        #[serde(default)]
+        heartbeat_ms: Option<u64>,
         tools: Vec<Tool>,
     },
     Heartbeat,
@@ -898,6 +935,7 @@ mod tests {
             "call-1".into(),
             ToolCall {
                 client_id: 7,
+                dispatched_at: tokio::time::Instant::now(),
                 claim: ToolClaim {
                     reply: tx,
                     slug: "test".into(),
@@ -1108,6 +1146,56 @@ mod tests {
 
         assert!(matches!(packet, Packet::Socket(SocketPacket::Heartbeat)));
     }
+
+    #[test]
+    fn socket_connect_decodes_legacy_and_supervision_metadata() {
+        let legacy: Packet = serde_json::from_value(json!({
+            "what": "socket",
+            "why": "connect",
+            "who": "wicket",
+            "where": "localhost",
+            "tools": []
+        }))
+        .unwrap();
+        let supervised: Packet = serde_json::from_value(json!({
+            "what": "socket",
+            "why": "connect",
+            "who": "wicket",
+            "where": "localhost",
+            "instance_id": "instance-1",
+            "version": "0.1.0",
+            "arch": "aarch64",
+            "sandbox": "seatbelt",
+            "heartbeat_ms": 20000,
+            "tools": []
+        }))
+        .unwrap();
+
+        match legacy {
+            Packet::Socket(SocketPacket::Connect {
+                instance_id,
+                heartbeat_ms,
+                ..
+            }) => {
+                assert_eq!(instance_id, None);
+                assert_eq!(heartbeat_ms, None);
+            }
+            _ => panic!("expected legacy socket connect"),
+        }
+        match supervised {
+            Packet::Socket(SocketPacket::Connect {
+                instance_id,
+                version,
+                heartbeat_ms,
+                ..
+            }) => {
+                assert_eq!(instance_id.as_deref(), Some("instance-1"));
+                assert_eq!(version.as_deref(), Some("0.1.0"));
+                assert_eq!(heartbeat_ms, Some(20_000));
+            }
+            _ => panic!("expected supervised socket connect"),
+        }
+    }
 }
 
 enum MainEvent {
@@ -1121,6 +1209,9 @@ enum MainEvent {
     },
     Disconnected {
         client_id: u64,
+    },
+    Status {
+        reply: oneshot::Sender<Value>,
     },
     ToolCheck {
         event: Box<MainEvent>,
@@ -1162,6 +1253,13 @@ struct Socket {
     who: Option<String>,
     r#where: String,
     tools: Option<ToolSet>,
+    instance_id: Option<String>,
+    version: Option<String>,
+    arch: Option<String>,
+    sandbox: Option<String>,
+    heartbeat_ms: Option<u64>,
+    connected_at: tokio::time::Instant,
+    last_seen_at: tokio::time::Instant,
     closed: bool,
     reader: tokio::task::AbortHandle,
     writer: tokio::task::AbortHandle,
@@ -1176,6 +1274,7 @@ struct ToolClaim {
 struct ToolCall {
     claim: ToolClaim,
     client_id: u64,
+    dispatched_at: tokio::time::Instant,
 }
 
 fn take_owned_call(
@@ -1237,6 +1336,30 @@ fn screenshot_effects(
     }
 }
 
+fn companion_effects(
+    effects: Vec<companion::Effect>,
+    sockets: &mut HashMap<u64, Socket>,
+    main_tx: &mpsc::UnboundedSender<MainEvent>,
+) {
+    for effect in effects {
+        let socket = match effect {
+            companion::Effect::Send { socket, packet } => {
+                if let Some(peer) = sockets.get(&socket) {
+                    if peer.closed || peer.tx.try_send(serde_json::to_string(&packet).expect("wire packet")).is_ok() { continue; }
+                } else { continue; }
+                socket
+            }
+            companion::Effect::Close(socket) => socket,
+        };
+        if let Some(peer) = sockets.get_mut(&socket) {
+            peer.closed = true;
+            peer.reader.abort();
+            peer.writer.abort();
+        }
+        let _ = main_tx.send(MainEvent::Disconnected { client_id: socket });
+    }
+}
+
 #[tokio::main]
 async fn main() {
     init_log().await;
@@ -1266,6 +1389,7 @@ async fn main() {
 
     let mut sockets: HashMap<u64, Socket> = HashMap::new();
     let mut screenshots = screenshot::Router::default();
+    let mut companions = companion::Router::default();
     let (ingress_tx, mut ingress_rx) = mpsc::channel::<MainEvent>(screenshot::INGRESS_CAPACITY);
     let mut screenshot_tick = tokio::time::interval(std::time::Duration::from_millis(250));
     let shutdown = false;
@@ -1323,6 +1447,8 @@ async fn main() {
             _ = screenshot_tick.tick() => {
                 let effects = screenshots.expired(std::time::Instant::now());
                 screenshot_effects(effects, &mut sockets, &mut tool_calls, &main_tx);
+                let effects = companions.expired(std::time::Instant::now());
+                companion_effects(effects, &mut sockets, &main_tx);
             }
             Some(event) = async {
                 tokio::select! { event = main_rx.recv() => event, event = ingress_rx.recv() => event }
@@ -1373,7 +1499,7 @@ async fn main() {
                             while let Some(result) = stream.next().await {
                                 match result {
                                     Ok(Message::Text(text)) => {
-                                        match screenshot::ingress(&text) {
+                                        match companion_ingress::preflight(&text).and_then(|()| screenshot::ingress(&text)) {
                                             Ok(data) => {
                                                 if ingress_tx.send(MainEvent::Packet { client_id, data }).await.is_err() { break; }
                                             }
@@ -1404,8 +1530,23 @@ async fn main() {
                             );
                             let _ = reader_events.send(MainEvent::Disconnected { client_id });
                         });
-                        sockets.insert(client_id, Socket { tx: socket_tx, who: None, r#where: "localhost".to_string(), tools: None, closed: false,
-                            reader: reader.abort_handle(), writer: writer.abort_handle() });
+                        let now = tokio::time::Instant::now();
+                        sockets.insert(client_id, Socket {
+                            tx: socket_tx,
+                            who: None,
+                            r#where: "localhost".to_string(),
+                            tools: None,
+                            instance_id: None,
+                            version: None,
+                            arch: None,
+                            sandbox: None,
+                            heartbeat_ms: None,
+                            connected_at: now,
+                            last_seen_at: now,
+                            closed: false,
+                            reader: reader.abort_handle(),
+                            writer: writer.abort_handle(),
+                        });
                     }
                     MainEvent::ToolCheck { event } => {
                         if shutdown {
@@ -1429,6 +1570,68 @@ async fn main() {
                         } else {
                             let _ = main_tx.send(*event);
                         }
+                    }
+                    MainEvent::Status { reply } => {
+                        let now = tokio::time::Instant::now();
+
+                        let mut socket_rows: Vec<(u64, Value)> = sockets.iter()
+                            .map(|(client_id, socket)| {
+                                let tools: Vec<&str> = socket.tools.as_ref()
+                                    .map(|toolset| toolset.tools.iter().map(|tool| tool.f.as_str()).collect())
+                                    .unwrap_or_default();
+                                (*client_id, json!({
+                                    "client_id": client_id,
+                                    "who": socket.who,
+                                    "where": socket.r#where,
+                                    "instance_id": socket.instance_id,
+                                    "version": socket.version,
+                                    "arch": socket.arch,
+                                    "sandbox": socket.sandbox,
+                                    "heartbeat_ms": socket.heartbeat_ms,
+                                    "lease": if socket.heartbeat_ms.is_some() { "observing" } else { "legacy" },
+                                    "connected_ms_ago": now.duration_since(socket.connected_at).as_millis(),
+                                    "last_seen_ms_ago": now.duration_since(socket.last_seen_at).as_millis(),
+                                    "tools": tools,
+                                }))
+                            })
+                            .collect();
+                        socket_rows.sort_by_key(|(client_id, _)| *client_id);
+
+                        let mut wicket_rows: Vec<(&str, Value)> = wickets.iter()
+                            .map(|(host, wicket)| {
+                                let (state, client_id) = match wicket.state {
+                                    WicketState::Starting => ("starting", None),
+                                    WicketState::Connected { client_id } => ("connected", Some(client_id)),
+                                    WicketState::Disconnected => ("disconnected", None),
+                                };
+                                (host.as_str(), json!({
+                                    "where": host,
+                                    "state": state,
+                                    "client_id": client_id,
+                                    "stashed": wicket.stashed.len(),
+                                }))
+                            })
+                            .collect();
+                        wicket_rows.sort_by_key(|(host, _)| *host);
+
+                        let mut call_rows: Vec<(&str, Value)> = tool_calls.iter()
+                            .map(|(call_id, call)| {
+                                (call_id.as_str(), json!({
+                                    "call_id": call_id,
+                                    "slug": call.claim.slug,
+                                    "client_id": call.client_id,
+                                    "dispatched_ms_ago": now.duration_since(call.dispatched_at).as_millis(),
+                                }))
+                            })
+                            .collect();
+                        call_rows.sort_by_key(|(call_id, _)| *call_id);
+
+                        let _ = reply.send(json!({
+                            "supervision": "observe_only",
+                            "sockets": socket_rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                            "wickets": wicket_rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                            "tool_calls": call_rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>(),
+                        }));
                     }
                     MainEvent::ToolsQuery { reply } => {
                         let host = "localhost".to_string();
@@ -1639,7 +1842,11 @@ async fn main() {
                                     let _ = claim.reply.send(ToolResult { output: "tool dispatch queue unavailable; call was not sent".into(), exit_code: 1, changes: None });
                                     continue;
                                 }
-                                tool_calls.insert(call_id.clone(), ToolCall { claim, client_id });
+                                tool_calls.insert(call_id.clone(), ToolCall {
+                                    claim,
+                                    client_id,
+                                    dispatched_at: tokio::time::Instant::now(),
+                                });
                                 let _ = timer_tx.send(Delayed {
                                     ms: 86_400_000,
                                     event: MainEvent::ToolCallTimeout { call_id },
@@ -1665,15 +1872,44 @@ async fn main() {
                     // lifecycle is retired.
                     MainEvent::Packet { client_id, data } => {
                         // Ignore packets already queued when a socket was closed.
-                        if sockets.get(&client_id).is_none_or(|s| s.closed) { continue; }
+                        let Some(socket) = sockets.get_mut(&client_id) else {
+                            trace!("wire", "reject",
+                                whom: "client",
+                                why: "the packet came from a socket the pump no longer owns",
+                                how: "websocket",
+                                client_id: client_id,
+                            );
+                            continue;
+                        };
+                        if socket.closed { continue; }
+                        socket.last_seen_at = tokio::time::Instant::now();
+
                         if data["what"] == "screenshot_save" {
                             let writers: Vec<_> = sockets.iter().filter(|(_, s)| !s.closed && s.who.as_deref() == Some("wicket") && s.r#where == "localhost").map(|(id, _)| *id).collect();
                             let effects = screenshots.packet(client_id, data, &writers, std::time::Instant::now());
                             screenshot_effects(effects, &mut sockets, &mut tool_calls, &main_tx);
                             continue;
                         }
-                        match serde_json::from_value::<Packet>(data) {
-                            Ok(Packet::Log(LogPacket::Write { whom, record })) => {
+                        if data["what"] == companion_ingress::FAMILY {
+                            let who = sockets.get(&client_id).and_then(|s| s.who.clone());
+                            let receivers: Vec<_> = sockets.iter().filter(|(_, s)| !s.closed && s.who.as_deref() == Some("socialite")).map(|(id, _)| *id).collect();
+                            let effects = companions.packet(client_id, who.as_deref(), data, &receivers, std::time::Instant::now());
+                            companion_effects(effects, &mut sockets, &main_tx);
+                            continue;
+                        }
+                        let packet = match serde_json::from_value::<Packet>(data) {
+                            Ok(packet) => packet,
+                            Err(e) => {
+                                error!("wire", "unrecognized", e,
+                                    whom: "client",
+                                    how: "json",
+                                    client_id: client_id,
+                                );
+                                continue;
+                            }
+                        };
+                        match packet {
+                            Packet::Log(LogPacket::Write { whom, record }) => {
                                 if let Err(reason) = validate_log_record(&record) {
                                     trace!("wire", "reject",
                                         whom: "client",
@@ -1699,7 +1935,7 @@ async fn main() {
                                     submit_log(whom, record);
                                 }
                             }
-                            Ok(Packet::Tool(ToolPacket::Response { call_id, output, exit_code, changes })) => {
+                            Packet::Tool(ToolPacket::Response { call_id, output, exit_code, changes }) => {
                                 if tool_calls.get(&call_id).is_some_and(|call| call.client_id != client_id) {
                                     trace!("tool", "reject_response", why: "response socket does not own the dispatched call", call_id: call_id, client_id: client_id);
                                     continue;
@@ -1739,7 +1975,7 @@ async fn main() {
                                     );
                                 }
                             }
-                            Ok(Packet::Tool(ToolPacket::BackgroundOutput { job_id, output_path, line })) => {
+                            Packet::Tool(ToolPacket::BackgroundOutput { job_id, output_path, line }) => {
                                 trace!("tool", "receive_output",
                                     client_id: client_id,
                                     job_id: job_id,
@@ -1747,12 +1983,12 @@ async fn main() {
                                     line: line,
                                 );
                             }
-                            Ok(Packet::Tool(ToolPacket::Notification {
+                            Packet::Tool(ToolPacket::Notification {
                                 slug,
                                 transcript,
                                 message,
                                 meta,
-                            })) => {
+                            }) => {
                                 trace!(
                                     "tool",
                                     "notify",
@@ -1763,8 +1999,23 @@ async fn main() {
                                     has_meta: meta.is_some(),
                                 );
                             }
-                            Ok(Packet::Socket(SocketPacket::Connect { who, r#where, tools })) => {
+                            Packet::Socket(SocketPacket::Connect {
+                                who,
+                                r#where,
+                                instance_id,
+                                version,
+                                arch,
+                                sandbox,
+                                heartbeat_ms,
+                                tools,
+                            }) => {
                                 let toolset = ToolSet { who: who.clone(), tools };
+                                // Re-advertising a connection never changes ownership of an
+                                // existing companion attempt, even if the name stays the same.
+                                if sockets.get(&client_id).is_some_and(|s| s.who.is_some()) {
+                                    let effects = companions.disconnected(client_id);
+                                    companion_effects(effects, &mut sockets, &main_tx);
+                                }
                                 let resolved_where = r#where.clone().unwrap_or_else(|| "localhost".to_string());
                                 trace!("websocket", "connect",
                                     whom: who,
@@ -1780,6 +2031,11 @@ async fn main() {
                                 socket.who = Some(who.clone());
                                 socket.r#where = resolved_where.clone();
                                 socket.tools = Some(toolset);
+                                socket.instance_id = instance_id;
+                                socket.version = version;
+                                socket.arch = arch;
+                                socket.sandbox = sandbox;
+                                socket.heartbeat_ms = heartbeat_ms;
                                 if who == "wicket" {
                                     let r#where = r#where.unwrap_or_else(|| {
                                         panic!("wicket connect without where from client {}", client_id);
@@ -1804,17 +2060,12 @@ async fn main() {
                                     }
                                 }
                             }
-                            Ok(Packet::Socket(SocketPacket::Heartbeat)) => {}
-                            Err(_) => {
-                                trace!("wire", "unrecognized", why: "invalid wire envelope",
-                                    whom: "client",
-                                    how: "json",
-                                    client_id: client_id,
-                                );
-                            }
+                            Packet::Socket(SocketPacket::Heartbeat) => {}
                         }
                     }
                     MainEvent::Disconnected { client_id } => {
+                        let effects = companions.disconnected(client_id);
+                        companion_effects(effects, &mut sockets, &main_tx);
                         let effects = screenshots.disconnected(client_id);
                         screenshot_effects(effects, &mut sockets, &mut tool_calls, &main_tx);
                         let disconnected_where = sockets
