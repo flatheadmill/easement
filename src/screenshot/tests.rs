@@ -108,6 +108,88 @@ fn only_the_dispatched_shotgun_call_can_begin_and_binding_is_router_owned() {
 }
 
 #[test]
+fn local_capacity_refusal_replaces_unknown_and_is_the_exact_tool_result() {
+    let now = Instant::now();
+    let mut router = registered(now);
+    let status = sent(
+        router.packet(
+            1,
+            source("status", json!({ "where": "localhost" })),
+            &[2],
+            now,
+        ),
+        2,
+    );
+    sent(
+        router.packet(2, writer(&status, "unknown", json!({})), &[2], now),
+        1,
+    );
+    let rejected = sent(
+        router.packet(
+            1,
+            source("reject", json!({ "reason": "retention_capacity" })),
+            &[2],
+            now,
+        ),
+        1,
+    );
+    assert_eq!(rejected["why"], "rejected");
+    assert_eq!(
+        router.tool_result("call-1", &rejected.to_string()).unwrap(),
+        rejected
+    );
+}
+
+#[test]
+fn abandon_after_unknown_is_local_but_receiving_is_cancelled_at_wicket() {
+    let now = Instant::now();
+    let mut unknown_router = registered(now);
+    let status = sent(
+        unknown_router.packet(
+            1,
+            source("status", json!({ "where": "localhost" })),
+            &[2],
+            now,
+        ),
+        2,
+    );
+    sent(
+        unknown_router.packet(2, writer(&status, "unknown", json!({})), &[2], now),
+        1,
+    );
+    let abandoned = sent(
+        unknown_router.packet(1, source("abandon", json!({})), &[2], now),
+        1,
+    );
+    assert_eq!(abandoned["why"], "abandoned");
+
+    let mut receiving_router = registered(now);
+    let status = sent(
+        receiving_router.packet(
+            1,
+            source("status", json!({ "where": "localhost" })),
+            &[2],
+            now,
+        ),
+        2,
+    );
+    sent(
+        receiving_router.packet(
+            2,
+            writer(&status, "receiving", json!({ "next_offset": 0 })),
+            &[2],
+            now,
+        ),
+        1,
+    );
+    let cancel = sent(
+        receiving_router.packet(1, source("abandon", json!({})), &[2], now),
+        2,
+    );
+    assert_eq!(cancel["why"], "cancel");
+}
+
+#[test]
 fn absent_ambiguous_and_remote_writers_are_not_admitted() {
     let now = Instant::now();
     for writers in [vec![], vec![2, 3]] {

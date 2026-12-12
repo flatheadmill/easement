@@ -7,11 +7,15 @@ blocking Wicket worker. Wicket opens its store lazily.
 
 The original tool arguments must carry a caller-known `operation_id`. A begin
 also requires `destination` in those original arguments. Status-only calls can
-omit destination. Shotgun additionally requires explicit action=capture|retry|status;
-all actions query status first, and only an explicit new capture may capture
-after unknown. Easement supplies the slug, logical caller, call ID, and
-selected source/writer socket IDs. Socket identities remain self-declared; this
-change enforces connection ownership, not authentication.
+omit destination. Shotgun additionally requires explicit
+action=capture|retry|status|abandon; all actions query status first, and only an
+explicit new capture may capture after unknown. Abandon releases Shotgun's
+retained bytes. After an unknown status Easement confirms that local
+abandonment without involving Wicket; after a receiving status it translates
+abandonment into Wicket's existing cancel command. Easement supplies the slug,
+logical caller, call ID, and selected source/writer socket IDs. Socket
+identities remain self-declared; this change enforces connection ownership, not
+authentication.
 
 All source packets have `what: screenshot_save`, `why`, `call_id`, `operation_id`,
 and `attempt_id`. Begin/status additionally select `where: localhost` (the
@@ -24,6 +28,8 @@ writer location, distinct from the original tool dispatch's source location).
 | finish | none | stored, published, failed, or unresolved |
 | status | `where` | unknown, receiving, or an existing outcome |
 | cancel | none | aborted, existing outcome, or unresolved |
+| abandon | none | abandoned after unknown, otherwise the cancel outcome |
+| reject | bounded reason code | rejected local producer admission |
 
 `intent` contains `destination`, `bytes`, lowercase `sha256`, `mode` (viewport or
 full_page), `source_url`, and `captured_at`. Wicket preserves the exact PNG bytes;

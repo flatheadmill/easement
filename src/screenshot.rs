@@ -77,6 +77,8 @@ struct SourcePacket {
     offset: Option<u64>,
     #[serde(default)]
     data: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 impl Router {
@@ -215,7 +217,63 @@ impl Router {
         if packet.why != "begin" && packet.why != "status" && packet.attempt_id != route.attempt {
             return Vec::new();
         }
+        if packet.why == "abandon"
+            && (packet.intent.is_some()
+                || packet.offset.is_some()
+                || packet.data.is_some()
+                || packet.r#where.is_some()
+                || packet.reason.is_some())
+        {
+            return violation(socket, "invalid local screenshot disposition fields");
+        }
+        if packet.why != "reject" && packet.reason.is_some() {
+            return violation(socket, "unexpected local screenshot reason");
+        }
+        if packet.why == "reject"
+            && route.phase == Phase::AwaitingBegin
+            && route.result.as_ref().and_then(|r| r["why"].as_str()) == Some("unknown")
+        {
+            let reason = match packet.reason.as_deref() {
+                Some("retention_capacity") => "Shotgun screenshot retention capacity reached",
+                Some("capture_failed") => "Shotgun exact PNG capture or validation failed",
+                _ => return violation(socket, "invalid local screenshot refusal"),
+            };
+            if packet.intent.is_some()
+                || packet.offset.is_some()
+                || packet.data.is_some()
+                || packet.r#where.is_some()
+            {
+                return violation(socket, "invalid local screenshot refusal fields");
+            }
+            let result = result_packet(
+                &packet.call_id,
+                route,
+                "rejected",
+                Some(reason),
+            );
+            route.result = Some(result.clone());
+            route.phase = Phase::Done;
+            advance(route, now);
+            return vec![Effect::Send {
+                socket: route.source,
+                packet: result,
+            }];
+        }
+        if packet.why == "abandon"
+            && route.phase == Phase::AwaitingBegin
+            && route.result.as_ref().and_then(|r| r["why"].as_str()) == Some("unknown")
+        {
+            let result = result_packet(&packet.call_id, route, "abandoned", None);
+            route.result = Some(result.clone());
+            route.phase = Phase::Done;
+            advance(route, now);
+            return vec![Effect::Send {
+                socket: route.source,
+                packet: result,
+            }];
+        }
         let mut fields = json!({});
+        let mut command_why = packet.why.as_str();
         let phase = match packet.why.as_str() {
             "begin" if matches!(route.phase, Phase::AwaitingBegin | Phase::Ready) => {
                 // A status observation can complete its own call, but cannot
@@ -344,6 +402,15 @@ impl Router {
                 }
                 Phase::Cancelling
             }
+            "abandon"
+                if route.phase == Phase::AwaitingBegin
+                    && route.result.as_ref().and_then(|r| r["why"].as_str())
+                        == Some("receiving") =>
+            {
+                route.result = None;
+                command_why = "cancel";
+                Phase::Cancelling
+            }
             _ => {
                 return violation(
                     socket,
@@ -363,7 +430,7 @@ impl Router {
         }
         route.phase = phase;
         advance(route, now);
-        let command = command(&packet.call_id, route, &packet.why, fields);
+        let command = command(&packet.call_id, route, command_why, fields);
         let writer = route.writer.expect("selected above");
         let mut effects = Vec::new();
         for id in superseded {
